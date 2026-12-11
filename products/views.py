@@ -27,7 +27,7 @@ class CategoryListCreateView(generics.ListCreateAPIView):
 
 # Product Views
 class ProductListCreateView(generics.ListCreateAPIView):
-    queryset = Product.objects.filter(is_active=True)
+    queryset = Product.objects.filter(is_active=True).select_related('seller', 'category')
     serializer_class = ProductSerializer
     permission_classes = [IsSelerOrReadOnly]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
@@ -36,14 +36,15 @@ class ProductListCreateView(generics.ListCreateAPIView):
 
 
 class ProductDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Product.objects.all()
+    queryset = Product.objects.select_related('seller', 'category')
     serializer_class = ProductSerializer
     permission_classes = [IsSelerOrReadOnly]
 
 
 class MyProductsView(generics.ListAPIView):
+    
     serializer_class = ProductSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Product.objects.filter(seller=self.request.user)
+       return Product.objects.filter(seller=self.request.user).select_related('seller', 'category')
