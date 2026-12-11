@@ -4,6 +4,11 @@ import hashlib
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import F
+
+
+class OutOfStock(Exception):
+    pass
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -69,9 +74,9 @@ class PlaceOrderView(APIView):
 
     def post(self, request):
         cart, _ = Cart.objects.get_or_create(user=request.user)
-        items = cart.items.all()
+        items = list(cart.items.select_related('product'))
 
-        if not items.exists():
+        if not items:
             return Response({'error': 'Cart is empty'}, status=400)
 
         shipping_address = request.data.get('shipping_address', '')
@@ -80,34 +85,45 @@ class PlaceOrderView(APIView):
 
         total = cart.get_total()
 
-        # Create Razorpay order (amount in paise)
-        razorpay_order = razorpay_client.order.create({
-            'amount': int(total * 100),  # convert ₹ to paise
-            'currency': 'INR',
-            'payment_capture': 1,        # auto capture payment
-        })
+        try:
+            with transaction.atomic():
+                # Reserve stock atomically: the database checks and decrements in one statement,
+                # so two buyers can never both take the last item.
+                for item in items:
+                    updated = Product.objects.filter(
+                        id=item.product_id, stock__gte=item.quantity
+                    ).update(stock=F('stock') - item.quantity)
+                    if updated == 0:
+                        raise OutOfStock(item.product.name)
 
-        # Create order in our DB
-        order = Order.objects.create(
-            user=request.user,
-            total_price=total,
-            shipping_address=shipping_address,
-            razorpay_order_id=razorpay_order['id'],
-        )
+                # Create Razorpay order (amount in paise); if this fails, everything rolls back
+                razorpay_order = razorpay_client.order.create({
+                    'amount': int(total * 100),
+                    'currency': 'INR',
+                    'payment_capture': 1,
+                })
 
-        # Move cart items → order items
-        for item in items:
-            OrderItem.objects.create(
-                order=order,
-                product=item.product,
-                quantity=item.quantity,
-                price=item.product.price,
-            )
-            item.product.stock -= item.quantity
-            item.product.save()
+                order = Order.objects.create(
+                    user=request.user,
+                    total_price=total,
+                    shipping_address=shipping_address,
+                    razorpay_order_id=razorpay_order['id'],
+                )
 
-        # Clear cart
-        items.delete()
+                OrderItem.objects.bulk_create([
+                    OrderItem(
+                        order=order,
+                        product=item.product,
+                        quantity=item.quantity,
+                        price=item.product.price,  # price at time of purchase
+                    )
+                    for item in items
+                ])
+
+                cart.items.all().delete()
+
+        except OutOfStock as exc:
+            return Response({'error': f'Not enough stock for {exc}'}, status=409)
 
         return Response({
             'order': OrderSerializer(order).data,
