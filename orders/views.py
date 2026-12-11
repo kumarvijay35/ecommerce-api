@@ -3,6 +3,7 @@ import hmac
 import hashlib
 
 from django.conf import settings
+from django.db import transaction
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -116,11 +117,10 @@ class PlaceOrderView(APIView):
             'currency': 'INR',
         }, status=201)
 
-
 class VerifyPaymentView(APIView):
     """
-    After Razorpay payment, frontend sends back the 3 fields.
-    We verify the signature to confirm payment is genuine.
+    After Razorpay payment, the frontend sends back the 3 fields.
+    We verify the signature on the server, safely and idempotently.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -129,52 +129,63 @@ class VerifyPaymentView(APIView):
         razorpay_payment_id = request.data.get('razorpay_payment_id')
         razorpay_signature = request.data.get('razorpay_signature')
 
-        # Find order
-        try:
-            order = Order.objects.get(
-                razorpay_order_id=razorpay_order_id,
-                user=request.user
-            )
-        except Order.DoesNotExist:
-            return Response({'error': 'Order not found'}, status=404)
+        if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature]):
+            return Response({'error': 'Missing payment fields'}, status=400)
 
-        # Verify signature
+        # Constant-time comparison prevents timing attacks
         message = f"{razorpay_order_id}|{razorpay_payment_id}"
         generated_signature = hmac.new(
             settings.RAZORPAY_KEY_SECRET.encode(),
             message.encode(),
             hashlib.sha256
         ).hexdigest()
+        signature_valid = hmac.compare_digest(generated_signature, razorpay_signature)
 
-        if generated_signature == razorpay_signature:
-            # Payment is genuine ✅
+        with transaction.atomic():
+            # Lock the order row so two simultaneous requests can't both process it
+            try:
+                order = Order.objects.select_for_update().get(
+                    razorpay_order_id=razorpay_order_id,
+                    user=request.user
+                )
+            except Order.DoesNotExist:
+                return Response({'error': 'Order not found'}, status=404)
+
+            # Idempotent: a repeated verification changes nothing and sends no second email
+            if order.payment_status == 'paid':
+                return Response({
+                    'message': 'Payment already verified',
+                    'order': OrderSerializer(order).data
+                })
+
+            if not signature_valid:
+                order.payment_status = 'failed'
+                order.save(update_fields=['payment_status'])
+                return Response({'error': 'Invalid payment signature'}, status=400)
+
             order.payment_status = 'paid'
             order.status = 'processing'
             order.razorpay_payment_id = razorpay_payment_id
             order.razorpay_signature = razorpay_signature
             order.save()
 
-            # Fire async email — does NOT block the response
-            items_summary = ", ".join([
-                f"{item.product.name} x{item.quantity}"
-                for item in order.items.all()
-            ])
-            send_order_confirmation_email.delay(
-                order_id=order.id,
-                user_email=order.user.email,
-                items_summary=items_summary,
-                total_amount=str(order.total_price)
+            items_summary = ", ".join(
+                f"{item.product.name} x{item.quantity}" for item in order.items.all()
             )
+            order_id, user_email, total = order.id, order.user.email, str(order.total_price)
 
-            return Response({
-                'message': 'Payment verified successfully!',
-                'order': OrderSerializer(order).data
-            })
-        else:
-            # Payment is fake ❌
-            order.payment_status = 'failed'
-            order.save()
-            return Response({'error': 'Payment verification failed!'}, status=400)
+            # Queue the email only after the transaction commits successfully
+            transaction.on_commit(lambda: send_order_confirmation_email.delay(
+                order_id=order_id,
+                user_email=user_email,
+                items_summary=items_summary,
+                total_amount=total,
+            ))
+
+        return Response({
+            'message': 'Payment verified successfully!',
+            'order': OrderSerializer(order).data
+        })
 
 
 class MyOrdersView(generics.ListAPIView):
