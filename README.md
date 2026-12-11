@@ -1,5 +1,7 @@
 # 🛒 E-Commerce REST API
 
+![tests](https://github.com/kumarvijay35/ecommerce-api/actions/workflows/tests.yml/badge.svg)
+
 A production-deployed REST API for an e-commerce platform, built with **Django REST Framework** — covering catalog, cart, orders, and live payments with Razorpay.
 
 ## 🚀 Live
