@@ -77,6 +77,7 @@ INSTALLED_APPS = [
     "users",
     "products",
     "orders",
+    "rest_framework_simplejwt.token_blacklist",
 ]
 
 # CORS first, then security, then WhiteNoise, then the rest.
@@ -118,14 +119,16 @@ WSGI_APPLICATION = "core.wsgi.application"
 # Database — Neon Postgres in production, SQLite locally
 # ---------------------------------------------------------------------------
 
-DATABASES = {
-    "default": dj_database_url.config(
-        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=600,
-        conn_health_checks=True,
-        ssl_require=not DEBUG,
-    )
-}
+_db = dj_database_url.config(
+    default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+    conn_max_age=600,
+    conn_health_checks=True,
+)
+# Require SSL only for real (non-SQLite) databases in production
+if _db["ENGINE"] != "django.db.backends.sqlite3" and not DEBUG:
+    _db.setdefault("OPTIONS", {})["sslmode"] = "require"
+
+DATABASES = {"default": _db}
 
 # Neon's pooled endpoint runs PgBouncer in transaction mode, which does not
 # support server-side cursors.
@@ -187,8 +190,10 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(hours=24),
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
 }
 
 
